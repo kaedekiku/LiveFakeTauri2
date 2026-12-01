@@ -462,6 +462,18 @@ try {
   assert(speedBarStyle?.includes("width") && speedBarStyle?.includes("background"), `speed bar should have width and background, got: ${speedBarStyle}`);
   console.log("e2e: [PASS] speed bar with gradient color");
 
+  // --- 19b. DOM: アドレスバーから板の URL を開くと板タブができる (同じ板は二重に開かない) ---
+  const openBoardTabCount = () => page.$$eval(".board-tab-bar > .board-tab:not(.placeholder):not(.viewer-tab)", (els) => els.length);
+  const activeBoardTabCount = () => page.$$eval(".board-tab-bar > .board-tab.active:not(.placeholder):not(.viewer-tab)", (els) => els.length);
+  const boardTabsAfterGo = await openBoardTabCount();
+  assert(boardTabsAfterGo >= 1, "opening a board URL from the address bar should add a board tab");
+  assert((await activeBoardTabCount()) === 1, "the board opened from the address bar should be the active board tab");
+  await page.fill(".address-input", testBoardUrl.replace(/\/+$/, ""));
+  await page.press(".address-input", "Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".threads tbody tr").length > 0, null, { timeout: 30000 });
+  assert((await openBoardTabCount()) === boardTabsAfterGo, "the same board without the trailing slash should not open a second board tab");
+  console.log(`e2e: [PASS] address bar opens a board tab (${boardTabsAfterGo} tab, no duplicate)`);
+
   // --- 20. DOM: アドレスバーの行の新着の操作 (読み上げ方・▶・字幕・クリア・新着レス) ---
   // (栞はボタンではなく、読んだ位置を自動で保存する作りになった)
   const ttsMode = await page.$(".tts-board-mode select");

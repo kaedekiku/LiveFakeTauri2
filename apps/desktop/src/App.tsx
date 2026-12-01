@@ -7099,8 +7099,45 @@ export default function App() {
       openThreadInTab(next, title);
       return;
     }
+    // 板のトップの URL は、板一覧から開いたときと同じく板タブとして開く (板タブが無いままスレ一覧だけ入れ替わらないように)
+    const board = boardEntryFromLocation(next);
+    if (board) {
+      selectBoard(board);
+      return;
+    }
     applyLocationToThread();
     void fetchThreadListFromCurrent(next);
+  };
+  // アドレスバーに入れた URL が 5ch・したらば・JPNKN の板のトップなら、板タブとして開くための板の情報を返す。
+  // 板のトップの形 (5ch・JPNKN は /板/、したらばは /カテゴリ/番号/) だけを受け付ける。
+  // それ以外 (サイトのトップ・ファイル名つき・? や # つきなど) は null で、今までどおりスレ一覧だけ取りに行く
+  const boardEntryFromLocation = (input: string): BoardEntry | null => {
+    const withScheme = /^https?:\/\//i.test(input) ? input : `https://${input}`;
+    if (!isSameSiteBoardUrl(withScheme)) return null;
+    let u: URL;
+    try { u = new URL(withScheme); } catch { return null; }
+    if (u.username || u.password || u.port || u.search || u.hash) return null;
+    const seg = u.pathname.split("/").filter(Boolean);
+    const isDirName = (s: string) => /^[A-Za-z0-9_-]+$/.test(s);
+    let url: string;
+    let slug: string;
+    if (detectSiteType(withScheme) === "shitaraba") {
+      if (seg.length !== 2 || !isDirName(seg[0]) || !/^\d+$/.test(seg[1])) return null;
+      url = `${u.origin}/${seg[0]}/${seg[1]}/`;
+      slug = `${seg[0]}/${seg[1]}`;
+    } else {
+      if (seg.length !== 1 || !isDirName(seg[0]) || seg[0] === "test") return null;
+      // 5ch の板はサーバーごとのホスト (xxx.5ch.io) にある。サイトのトップのホストのページは板ではない
+      const host = u.hostname.toLowerCase();
+      if (detectSiteType(withScheme) === "fiveCh" && (/^(5ch\.io|5ch\.net|2ch\.net)$/.test(host) || /^(www|itest)\./.test(host))) return null;
+      url = `${u.origin}/${seg[0]}/`;
+      slug = seg[0];
+    }
+    // 同じ板の板タブがもう開いていれば、そのタブを選ぶ (末尾の / や http・https の違いで二重に開かない)
+    const key = boardKeyOfUrl(url);
+    const open = key ? boardTabs.find((t) => boardKeyOfUrl(t.boardUrl) === key) : undefined;
+    if (open) return { boardName: open.title, url: open.boardUrl };
+    return { boardName: (key && boardNameMapRef.current.get(key)) || slug, url };
   };
 
   const refreshByLocationInput = () => {
