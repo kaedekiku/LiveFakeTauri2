@@ -353,6 +353,7 @@ UTF-8 / Shift_JIS / EUC-JP のスコアリングによる自動判定を行う�
   配信ホワイトリストに追加 / 解除 (掲示板のレスだけ)
 - ビュワーの表示にワード・名前・ID のハイライトを付ける (最新レス欄は ID の色だけ)。OBS 表示には付けない
 - 配信ホワイトリスト: 日本時間の当日分を `data/viewer-whitelist.json` に保存。直接入力・単語での自動追加 (`viewer-autoadd.json`)。
+  自動追加の対象はタブの「ビュワー」のチェック (`viewerOn`) を外していないスレの新着。
   登録項目 (ID・自動追加の単語・外した ID) は配信用マスク (`streamMaskEnabled`) で伏せられる
 - OBS 表示は `crates/core-overlay`: `127.0.0.1` だけで待ち受ける HTTP/WebSocket サーバー (既定ポート 11290、既定オフ)。
   Host ヘッダが 127.0.0.1/localhost 以外なら 403、`/ws` は Origin が無いか同じ origin のときだけ受け付ける。

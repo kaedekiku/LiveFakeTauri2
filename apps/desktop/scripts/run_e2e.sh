@@ -29,8 +29,16 @@ export EMBER_DATA_DIR="$DATA_DIR"
 export E2E_DATA_MARKER
 echo "e2e: data folder for this run: $DATA_DIR"
 
+# The window is created hidden (tauri.e2e.conf.json, visible: false), so a run does not get in the way
+# of other work. Set E2E_FOREGROUND=1 to watch it.
+CONFIG_ARGS=()
+if [ "${E2E_FOREGROUND:-}" != "1" ]; then
+  CONFIG_ARGS=(--config src-tauri/tauri.e2e.conf.json)
+  echo "e2e: the window is not shown on screen (E2E_FOREGROUND=1 to show it)"
+fi
+
 echo "e2e: starting npx tauri dev (debug port=$DEBUG_PORT)..."
-npx tauri dev 2>&1 &
+npx tauri dev ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} 2>&1 &
 TAURI_PID=$!
 
 cleanup() {

@@ -1,6 +1,8 @@
 param(
   [int]$DebugPort = 9248,
-  [int]$StartupTimeout = 120
+  [int]$StartupTimeout = 120,
+  # Show the window as usual (default: the window is not shown on screen at all)
+  [switch]$Foreground
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,11 +35,20 @@ $env:EMBER_DATA_DIR = $dataDir
 $env:E2E_DATA_MARKER = $marker
 Write-Host "e2e: data folder for this run: $dataDir"
 
-# Use the test identifier (tauri.test.conf.json) so this can run while the everyday LiveFake is open
+# Use the test identifier (tauri.test.conf.json) so this can run while the everyday LiveFake is open.
+# tauri.e2e.conf.json is merged on top of it: the window is created hidden (visible: false), so a run does not
+# get in the way of other work. The tests drive the page over CDP and do not need the window on screen.
+# ("alwaysOnBottom" is not enough on Windows: the window still opens right below the active one, above all others.)
+# Pass -Foreground (or set E2E_FOREGROUND=1) to watch it.
+$configArgs = "--config src-tauri/tauri.test.conf.json"
+if (-not $Foreground -and $env:E2E_FOREGROUND -ne "1") {
+  $configArgs += " --config src-tauri/tauri.e2e.conf.json"
+  Write-Host "e2e: the window is not shown on screen (-Foreground to show it)"
+}
 Write-Host "e2e: starting cargo tauri dev (test identifier, CDP port=$DebugPort)..."
 
 $tauriProc = Start-Process -FilePath "cmd.exe" `
-  -ArgumentList "/c cd /d `"$PSScriptRoot\..`" && npx tauri dev --config src-tauri/tauri.test.conf.json 2>&1" `
+  -ArgumentList "/c cd /d `"$PSScriptRoot\..`" && npx tauri dev $configArgs 2>&1" `
   -WorkingDirectory "$PSScriptRoot\.." `
   -WindowStyle Hidden `
   -PassThru

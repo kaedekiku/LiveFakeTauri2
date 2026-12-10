@@ -791,7 +791,9 @@ fn main() {
     if args.first().map(|a| a == "/T").unwrap_or(false) { std::thread::sleep(std::time::Duration::from_millis(300)); }
     let log = std::env::current_exe().unwrap().with_file_name("calls.log");
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
-    writeln!(f, "{}", args.join("\t")).unwrap();
+    // 1 行を 1 回の書き込みで書く。writeln! は本文と改行を別々に書くので、同時に動いた 2 つの代役の行が
+    // 1 行に混ざり、試験がときどき失敗していた (2026-12-10、15 回中 3 回)
+    f.write_all(format!("{}\n", args.join("\t")).as_bytes()).unwrap();
 }
 "#).unwrap();
         let exe = dir.join("RemoteTalk.exe");

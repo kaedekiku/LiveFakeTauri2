@@ -20,6 +20,26 @@ function assert(cond, message) {
   if (!cond) throw new Error(message);
 }
 
+// アプリの命令 (Tauri の invoke) を呼ぶ。決めた時間を過ぎても返らなければ失敗にする。
+// 命令の中で異常終了が起きると応答が返らないので、時間を切らないとここで待ち続ける
+// (2026-12-10、投稿フォームを読む命令が返らず、E2E が 3 時間近く止まった)
+const INVOKE_TIMEOUT_MS = 60_000;
+function tauriInvoke(page, cmd, args = {}) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${cmd} が ${INVOKE_TIMEOUT_MS / 1000} 秒たっても返りません`)), INVOKE_TIMEOUT_MS);
+  });
+  const call = page.evaluate(([c, a]) => window.__TAURI_INTERNALS__.invoke(c, a), [cmd, args]);
+  return Promise.race([call, timeout]).finally(() => clearTimeout(timer));
+}
+
+// 画面の操作の側で止まったときの備え。全体がこの時間を過ぎたら、失敗として終える
+const OVERALL_TIMEOUT_MS = 15 * 60_000;
+setTimeout(() => {
+  console.error(`\ne2e: FAILED - 全体で ${OVERALL_TIMEOUT_MS / 60_000} 分を過ぎました`);
+  process.exit(1);
+}, OVERALL_TIMEOUT_MS).unref();
+
 let browser;
 try {
   console.log(`e2e: connecting to CDP at ${CDP_URL}`);
@@ -44,7 +64,7 @@ try {
   // つないだアプリが、この回のために作った保存先を使っていること。ふだんのデータを上書きしないため
   const dataMarker = process.env.E2E_DATA_MARKER?.trim();
   assert(dataMarker, "E2E_DATA_MARKER がありません。npm run test:e2e (run_e2e.ps1 / run_e2e.sh) から実行してください。何も書き込まずに止めます");
-  const markerFavs = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke("load_favorites", {}));
+  const markerFavs = await tauriInvoke(page, "load_favorites");
   assert(
     Array.isArray(markerFavs?.boards) && markerFavs.boards.some((b) => b?.boardName === dataMarker),
     "つないだアプリは、試験用の保存先を使っていません (目印が読めません)。何も書き込まずに止めます"
@@ -57,16 +77,12 @@ try {
   console.log("e2e: [PASS] runtime is TAURI");
 
   // --- 2. IPC: fetch_bbsmenu_summary ---
-  const menuResult = await page.evaluate(() =>
-    window.__TAURI_INTERNALS__.invoke("fetch_bbsmenu_summary", {})
-  );
+  const menuResult = await tauriInvoke(page, "fetch_bbsmenu_summary");
   assert(menuResult && menuResult.topLevelKeys > 0, `bbsmenu should have keys, got: ${JSON.stringify(menuResult)}`);
   console.log(`e2e: [PASS] bbsmenu summary: ${menuResult.topLevelKeys} top-level keys`);
 
   // --- 3. IPC: fetch_board_categories ---
-  const categories = await page.evaluate(() =>
-    window.__TAURI_INTERNALS__.invoke("fetch_board_categories", {})
-  );
+  const categories = await tauriInvoke(page, "fetch_board_categories");
   assert(Array.isArray(categories) && categories.length > 0, `expected board categories array, got: ${JSON.stringify(categories).substring(0, 200)}`);
   const totalBoards = categories.reduce((s, c) => s + c.boards.length, 0);
   console.log(`e2e: [PASS] board categories: ${categories.length} categories, ${totalBoards} boards`);
@@ -95,9 +111,7 @@ try {
   assert(testBoardUrl, "could not find a suitable board URL to test");
   console.log(`e2e: testing thread list from: ${testBoardUrl}`);
 
-  const threads = await page.evaluate(async (url) => {
-    return window.__TAURI_INTERNALS__.invoke("fetch_thread_list", { threadUrl: url, limit: 20 });
-  }, testBoardUrl);
+  const threads = await tauriInvoke(page, "fetch_thread_list", { threadUrl: testBoardUrl, limit: 20 });
   assert(Array.isArray(threads) && threads.length > 0, `expected threads > 0 from ${testBoardUrl}, got ${threads?.length ?? 0}`);
   console.log(`e2e: [PASS] thread list: ${threads.length} threads from ${testBoardUrl}`);
 
@@ -111,9 +125,7 @@ try {
 
   // --- 5. IPC: fetch_thread_responses_command ---
   // 戻り値は { responses: [...], title } (スレタイも一緒に返す)
-  const fetched = await page.evaluate(async (url) => {
-    return window.__TAURI_INTERNALS__.invoke("fetch_thread_responses_command", { threadUrl: url, limit: 50 });
-  }, firstThread.threadUrl);
+  const fetched = await tauriInvoke(page, "fetch_thread_responses_command", { threadUrl: firstThread.threadUrl, limit: 50 });
   const responses = fetched?.responses;
   assert(Array.isArray(responses) && responses.length > 0, `expected responses > 0, got ${responses?.length ?? 0}`);
   console.log(`e2e: [PASS] responses: ${responses.length} from thread "${firstThread.title.substring(0, 30)}"`);
@@ -127,9 +139,7 @@ try {
   console.log(`e2e: [PASS] response structure: No.${firstResp.responseNo} by "${firstResp.name}" (${firstResp.body.length} chars)`);
 
   // --- 6. IPC: probe_thread_post_form ---
-  const postForm = await page.evaluate(async (url) => {
-    return window.__TAURI_INTERNALS__.invoke("probe_thread_post_form", { threadUrl: url });
-  }, firstThread.threadUrl);
+  const postForm = await tauriInvoke(page, "probe_thread_post_form", { threadUrl: firstThread.threadUrl });
   assert(postForm.bbs, `post form should have bbs field, got: ${JSON.stringify(postForm)}`);
   assert(postForm.key, "post form should have key field");
   assert(postForm.time, "post form should have time field");
@@ -170,15 +180,11 @@ try {
   // Save a favorite board
   const testFavBoard = { boardName: "e2e-test-board", url: "https://mao.5ch.io/e2etest/" };
   const favData = { boards: [testFavBoard], threads: [{ threadUrl: firstThread.threadUrl, title: firstThread.title, boardUrl: testBoardUrl }] };
-  await page.evaluate(async (data) => {
-    return window.__TAURI_INTERNALS__.invoke("save_favorites", { favorites: data });
-  }, favData);
+  await tauriInvoke(page, "save_favorites", { favorites: favData });
   console.log("e2e: [PASS] save_favorites succeeded");
 
   // Load favorites back and validate
-  const loadedFavs = await page.evaluate(() =>
-    window.__TAURI_INTERNALS__.invoke("load_favorites", {})
-  );
+  const loadedFavs = await tauriInvoke(page, "load_favorites");
   assert(loadedFavs.boards.length === 1, `expected 1 fav board, got ${loadedFavs.boards.length}`);
   assert(loadedFavs.boards[0].boardName === "e2e-test-board", `fav board name mismatch: ${loadedFavs.boards[0].boardName}`);
   assert(loadedFavs.threads.length === 1, `expected 1 fav thread, got ${loadedFavs.threads.length}`);
@@ -186,47 +192,33 @@ try {
   console.log(`e2e: [PASS] load_favorites: ${loadedFavs.boards.length} boards, ${loadedFavs.threads.length} threads`);
 
   // Clean up favorites
-  await page.evaluate(async () => {
-    return window.__TAURI_INTERNALS__.invoke("save_favorites", { favorites: { boards: [], threads: [] } });
-  });
-  const cleanedFavs = await page.evaluate(() =>
-    window.__TAURI_INTERNALS__.invoke("load_favorites", {})
-  );
+  await tauriInvoke(page, "save_favorites", { favorites: { boards: [], threads: [] } });
+  const cleanedFavs = await tauriInvoke(page, "load_favorites");
   assert(cleanedFavs.boards.length === 0, "fav boards should be empty after cleanup");
   assert(cleanedFavs.threads.length === 0, "fav threads should be empty after cleanup");
   console.log("e2e: [PASS] favorites cleanup verified");
 
   // --- 9. IPC: NG filters CRUD ---
   const testNg = { words: ["e2e-ng-word"], ids: ["e2e-ng-id"], names: ["e2e-ng-name"] };
-  await page.evaluate(async (data) => {
-    return window.__TAURI_INTERNALS__.invoke("save_ng_filters", { filters: data });
-  }, testNg);
+  await tauriInvoke(page, "save_ng_filters", { filters: testNg });
   console.log("e2e: [PASS] save_ng_filters succeeded");
 
-  const loadedNg = await page.evaluate(() =>
-    window.__TAURI_INTERNALS__.invoke("load_ng_filters", {})
-  );
+  const loadedNg = await tauriInvoke(page, "load_ng_filters");
   assert(loadedNg.words.length === 1 && loadedNg.words[0] === "e2e-ng-word", `ng words mismatch: ${JSON.stringify(loadedNg.words)}`);
   assert(loadedNg.ids.length === 1 && loadedNg.ids[0] === "e2e-ng-id", `ng ids mismatch: ${JSON.stringify(loadedNg.ids)}`);
   assert(loadedNg.names.length === 1 && loadedNg.names[0] === "e2e-ng-name", `ng names mismatch: ${JSON.stringify(loadedNg.names)}`);
   console.log(`e2e: [PASS] load_ng_filters: ${loadedNg.words.length}W/${loadedNg.ids.length}ID/${loadedNg.names.length}N`);
 
   // Clean up NG filters
-  await page.evaluate(async () => {
-    return window.__TAURI_INTERNALS__.invoke("save_ng_filters", { filters: { words: [], ids: [], names: [] } });
-  });
+  await tauriInvoke(page, "save_ng_filters", { filters: { words: [], ids: [], names: [] } });
   console.log("e2e: [PASS] ng filters cleanup done");
 
   // --- 10. IPC: read status CRUD ---
   const testReadStatus = { [testBoardUrl]: { [firstThread.threadKey]: firstThread.responseCount } };
-  await page.evaluate(async (data) => {
-    return window.__TAURI_INTERNALS__.invoke("save_read_status", { status: data });
-  }, testReadStatus);
+  await tauriInvoke(page, "save_read_status", { status: testReadStatus });
   console.log("e2e: [PASS] save_read_status succeeded");
 
-  const loadedRead = await page.evaluate(() =>
-    window.__TAURI_INTERNALS__.invoke("load_read_status", {})
-  );
+  const loadedRead = await tauriInvoke(page, "load_read_status");
   assert(typeof loadedRead === "object", "read status should be an object");
   assert(loadedRead[testBoardUrl], `read status should have entry for ${testBoardUrl}`);
   assert(loadedRead[testBoardUrl][firstThread.threadKey] === firstThread.responseCount,
@@ -234,9 +226,7 @@ try {
   console.log(`e2e: [PASS] load_read_status: ${firstThread.threadKey}=${loadedRead[testBoardUrl][firstThread.threadKey]}`);
 
   // Clean up read status
-  await page.evaluate(async () => {
-    return window.__TAURI_INTERNALS__.invoke("save_read_status", { status: {} });
-  });
+  await tauriInvoke(page, "save_read_status", { status: {} });
   console.log("e2e: [PASS] read status cleanup done");
 
   // --- 11. DOM: thread search filter ---

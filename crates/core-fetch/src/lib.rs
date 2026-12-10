@@ -1385,7 +1385,8 @@ fn extract_attr(snippet: &str, attr: &str) -> Option<String> {
 fn extract_input_value(html: &str, name: &str) -> Option<String> {
     for marker in [format!("name=\"{name}\""), format!("name='{name}'")] {
         if let Some(idx) = html.find(&marker) {
-            let end = (idx + 400).min(html.len());
+            // 範囲の終わりは文字の境目に合わせる (文字の途中で切ると異常終了する)
+            let end = html.floor_char_boundary(idx + 400);
             let snippet = &html[idx..end];
             if let Some(v) = extract_attr(snippet, "value") {
                 return Some(v);
@@ -1398,7 +1399,8 @@ fn extract_input_value(html: &str, name: &str) -> Option<String> {
 fn detect_post_form_action(html: &str) -> Option<String> {
     let bbs_idx = html.find("bbs.cgi")?;
     let form_idx = html[..bbs_idx].rfind("<form").unwrap_or(0);
-    let end = (bbs_idx + 300).min(html.len());
+    // 範囲の終わりは文字の境目に合わせる (文字の途中で切ると異常終了する)
+    let end = html.floor_char_boundary(bbs_idx + 300);
     let snippet = &html[form_idx..end];
     extract_attr(snippet, "action")
 }
@@ -3371,6 +3373,36 @@ mod tests {
         assert_eq!(tokens.time, "1741320000");
         assert_eq!(tokens.oekaki_thread1, Some("1".to_string()));
         assert!(tokens.has_message_textarea);
+    }
+
+    // 値を探す範囲の終わりが日本語の文字の途中に当たっても、異常終了しない。
+    // 実際のスレのページで「byte index … is not a char boundary」になり、診断の命令が返らなかった (2026-12-10)
+    #[test]
+    fn parse_post_form_tokens_survives_window_ending_inside_a_char() {
+        // 「あ」は UTF-8 で 3 バイト。前に置く 1 バイトの字の数を変えて、範囲の終わりが文字の 1・2・3 バイト目の
+        // どれに当たる並びも通す
+        for pad in 0..3 {
+            let html = format!(
+                "<form action=\"//mao.5ch.io/test/bbs.cgi\" method=\"POST\">\
+                 <input type=\"hidden\" name=\"bbs\" value=\"ngt\">\
+                 <input type=\"hidden\" name=\"key\" value=\"9240230711\">\
+                 <input type=\"hidden\" name=\"time\" value=\"1741320000\">\
+                 <textarea name=\"MESSAGE\"></textarea></form>{}{}",
+                "x".repeat(pad),
+                "あ".repeat(400),
+            );
+            let tokens = parse_post_form_tokens("https://mao.5ch.io/test/read.cgi/ngt/9240230711/", &html)
+                .unwrap_or_else(|e| panic!("pad={pad}: {e}"));
+            assert_eq!(tokens.post_url, "https://mao.5ch.io/test/bbs.cgi");
+            assert_eq!(tokens.bbs, "ngt");
+            assert_eq!(tokens.key, "9240230711");
+            assert_eq!(tokens.time, "1741320000");
+            assert_eq!(tokens.oekaki_thread1, None);
+            assert!(tokens.has_message_textarea);
+        }
+        // 値の途中で範囲が終わる (閉じる引用符が範囲の外) ときは、読めなかった扱いにする。異常終了はしない
+        let cut = format!("<form action=\"/test/bbs.cgi\"><input name=\"bbs\" value=\"{}", "あ".repeat(400));
+        assert!(parse_post_form_tokens("https://mao.5ch.io/test/read.cgi/ngt/1/", &cut).is_err());
     }
 
     #[test]

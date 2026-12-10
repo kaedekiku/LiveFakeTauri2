@@ -131,7 +131,7 @@ type ThreadTab = {
   title: string;
   /** このタブ (スレ・Twitch チャンネル) の新着を読み上げない */
   ttsOff?: boolean;
-  /** ビュワーの「選んだスレを流す」の対象にする (掲示板のスレだけ)。既定 (未設定) はオン、false でオフ */
+  /** ビュワーの「選んだスレを流す」と、配信ホワイトリストの自動追加の対象にする (掲示板のスレだけ)。既定 (未設定) はオン、false でオフ */
   viewerOn?: boolean;
   /** 掲示板のログを残す (設定の「ログを残すスレ」が「選んだスレだけ」のときに使う)。既定 (未設定) はオフ */
   logOn?: boolean;
@@ -2933,6 +2933,8 @@ export default function App() {
     for (const a of arrivals) {
       if (count >= cfg.limit) break;
       if (a.isAbone || !a.id || isChatSource(viewerSourceOf(a.threadUrl))) continue;
+      // タブの「ビュワー」のチェックを外したスレは対象にしない (「選んだスレを流す」のオン・オフには関係しない)
+      if (isTabViewerOff(a.threadUrl)) continue;
       if (broadcastWhitelistRef.current[a.id] || added[a.id] || whitelistRemoved.includes(a.id)) continue;
       const hit = words.find((w) => ngMatch(w, a.plain));
       if (!hit) continue;
@@ -6235,6 +6237,8 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [boardLogCommitVersion, appSettingsReady, settingsOpen]);
   const isTabViewerOn = (url: string) => threadTabsRef.current.some((t) => t.threadUrl === url && t.viewerOn !== false);
+  // 「ビュワー」のチェックを外してあるスレか (配信ホワイトリストの自動追加の対象から外す。閉じたタブの分は外してあるとは扱わない)
+  const isTabViewerOff = (url: string) => threadTabsRef.current.some((t) => t.threadUrl === url && t.viewerOn === false);
   const toggleTabViewer = (url: string) => {
     setThreadTabs((prev) => prev.map((t) => (t.threadUrl === url ? { ...t, viewerOn: t.viewerOn === false } : t)));
   };
@@ -9889,20 +9893,26 @@ export default function App() {
     tab?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
   }, [activeTabIndex]);
 
+  // 自動更新の巡回。タイマーに渡した関数は、タイマーを作ったときの描画の状態をつかんだままになる。
+  // 表のタブがチャットのときはタブの一覧が変わらずタイマーを作り直さないので、そのあとで切り替えた設定
+  // (読み上げのオン・オフと読み上げ方、ホワイトリストの自動追加の設定・今日外した ID など) が巡回に届かなかった。
+  // 毎回の描画で入れ替える ref を通して呼び、いつも今の設定で取得する。タイマーを作り直すきっかけ (依存の並び) は変えない
+  const autoRefreshTickRef = useRef<() => void>(() => {});
+  autoRefreshTickRef.current = () => {
+    // Fetch active tab responses (with UI update)
+    void fetchResponsesFromCurrent(undefined, { keepSelection: true });
+    // Fetch all background tabs silently
+    const activeUrl = threadTabs[activeTabIndex]?.threadUrl;
+    for (const tab of threadTabs) {
+      if (tab.threadUrl !== activeUrl) {
+        void fetchBackgroundTabResponses(tab.threadUrl, tab.title);
+      }
+    }
+    void refreshThreadListSilently();
+  };
   useEffect(() => {
     if (!autoRefreshEnabled || !isTauriRuntime()) return;
-    const id = setInterval(() => {
-      // Fetch active tab responses (with UI update)
-      void fetchResponsesFromCurrent(undefined, { keepSelection: true });
-      // Fetch all background tabs silently
-      const activeUrl = threadTabs[activeTabIndex]?.threadUrl;
-      for (const tab of threadTabs) {
-        if (tab.threadUrl !== activeUrl) {
-          void fetchBackgroundTabResponses(tab.threadUrl, tab.title);
-        }
-      }
-      void refreshThreadListSilently();
-    }, autoRefreshInterval * 1000);
+    const id = setInterval(() => autoRefreshTickRef.current(), autoRefreshInterval * 1000);
     return () => clearInterval(id);
   }, [autoRefreshEnabled, autoRefreshInterval, threadUrl, threadTabs, activeTabIndex]);
 
@@ -12298,7 +12308,7 @@ export default function App() {
             </button>
           )}
           {threadTabs[tabMenu.tabIndex] && isBoardThreadUrl(threadTabs[tabMenu.tabIndex].threadUrl) && (
-            <button onClick={() => { toggleTabViewer(threadTabs[tabMenu.tabIndex].threadUrl); setTabMenu(null); }} title="ビュワーの「選んだスレを流す」の対象にする・やめる">
+            <button onClick={() => { toggleTabViewer(threadTabs[tabMenu.tabIndex].threadUrl); setTabMenu(null); }} title="ビュワーの「選んだスレを流す」と、配信ホワイトリストの自動追加の対象にする・やめる">
               {threadTabs[tabMenu.tabIndex].viewerOn !== false ? "ビュワーに流さない" : "ビュワーに流す"}
             </button>
           )}
@@ -14383,7 +14393,7 @@ export default function App() {
                             <input type="checkbox" checked={!t.ttsOff} onChange={() => toggleTabTts(t.threadUrl)} />読み上げ
                           </label>
                           {!ch && !yt && (
-                            <label title="ビュワーの「選んだスレを流す」がオンのとき、このスレのレスをビュワーに流す">
+                            <label title="ビュワーの「選んだスレを流す」がオンのとき、このスレのレスをビュワーに流す。チェックを外したスレは配信ホワイトリストの自動追加の対象にもしない">
                               <input type="checkbox" checked={t.viewerOn !== false} onChange={() => toggleTabViewer(t.threadUrl)} />ビュワー
                             </label>
                           )}
@@ -14515,7 +14525,7 @@ export default function App() {
                   <input type="checkbox" checked={whitelistAutoConfig.enabled} onChange={(e) => setWhitelistAutoConfig((c) => ({ ...c, enabled: e.target.checked }))} />
                   <span>登録した単語を本文に含むレスの ID を自動でホワイトリストに入れる</span>
                 </label>
-                <p className="settings-hint">開いているスレの新着が対象です (Twitch・NG に当たるレスは対象外)。1行に1つ。部分一致で、/…/ で囲むと正規表現として扱います。今日手で外した ID は自動では入れ直しません。</p>
+                <p className="settings-hint">開いているスレの新着が対象です (Twitch・NG に当たるレスと、設定 &gt; 接続とログ で「ビュワー」のチェックを外したスレのレスは対象外)。1行に1つ。部分一致で、/…/ で囲むと正規表現として扱います。今日手で外した ID は自動では入れ直しません。</p>
                 <textarea className={[streamMaskEnabled ? "masked-text" : undefined, "lf-full-width"].filter(Boolean).join(" ")} value={whitelistAutoConfig.words} onChange={(e) => setWhitelistAutoConfig((c) => ({ ...c, words: e.target.value }))} rows={4} placeholder={"例:\n配信者さんへ\n/質問[:：]/"} />
                 <div className="settings-row">
                   <span>1日に自動で入れる上限</span>

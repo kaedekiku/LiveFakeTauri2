@@ -5807,7 +5807,8 @@ async fn open_image_popup(
 
     // If popup already exists and is visible, emit event to add tab and focus
     if let Some(win) = app.get_webview_window("image_popup") {
-        if win.is_visible().unwrap_or(false) {
+        // 試験用に窓を画面に出さないビルドでは、表示の状態で「閉じかけ」を見分けられないので、開いている扱いにする
+        if win.is_visible().unwrap_or(false) || windows_hidden_for_tests() {
             let _ = app.emit_to("image_popup", "image-popup-add-tab", &entry);
             let _ = win.set_focus();
             return Ok(());
@@ -6202,7 +6203,10 @@ fn subtitle_control(app: AppHandle, action: String) -> Result<(), String> {
         "open-settings" => {
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.unminimize();
-                let _ = main.show();
+                // 試験用に窓を画面に出さないビルドでは、ここでも出さない
+                if !windows_hidden_for_tests() {
+                    let _ = main.show();
+                }
                 let _ = main.set_focus();
             }
         }
@@ -6469,12 +6473,28 @@ fn subtitle_id_font_family(app: AppHandle, family: String) -> Result<(), String>
     Ok(())
 }
 
+/// 自動の試験 (E2E・回帰の確認) のあいだ、窓を画面に出さないビルドかどうか。起動時に 1 回決める (setup)。
+static HIDE_WINDOWS_FOR_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 窓を画面に出さないビルドかどうかを決める。
+/// 確認用の識別子 (末尾が .test) で、メインの窓が「表示しない」設定 (tauri.e2e.conf.json を重ねたビルド) のときだけ真。
+/// どちらもビルドのときに埋め込まれる値で、起動のあとに切り替える方法は無い。配布する版は識別子が違うので、必ず偽になる
+fn decide_hide_windows_for_tests(identifier: &str, main_visible: Option<bool>) -> bool {
+    identifier.ends_with(".test") && main_visible == Some(false)
+}
+
+fn windows_hidden_for_tests() -> bool {
+    HIDE_WINDOWS_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// WebView2 のユーザーデータ (HTTP キャッシュ・Cookie・GPU キャッシュ等) の保存先 (data\webview)。
 /// 指定しないと Tauri が %LOCALAPPDATA%\<identifier> に作るため、全ウィンドウの作成時に必ずこれを通す。
 /// (同じフォルダを使う WebView は起動オプションも揃える必要がある。オプションは run() で環境変数に一括設定している)
 fn portable_webview<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
     builder: WebviewWindowBuilder<'a, R, M>,
 ) -> WebviewWindowBuilder<'a, R, M> {
+    // 自動の試験用のビルドでは、どの窓も画面に出さない (字幕・画像・書き込みの窓も、ここを通るので同じ扱いになる)
+    let builder = if windows_hidden_for_tests() { builder.visible(false).focused(false) } else { builder };
     match core_store::portable_data_dir() {
         Ok(dir) => builder.data_directory(dir.join("webview")),
         Err(e) => {
@@ -6610,6 +6630,12 @@ pub fn run() {
             // 保存済みの Twitch ログインがあれば EventSub (入力の無い報酬・自動報酬・フォロー) を始める
             app.state::<twitch_auth::TwitchAuthState>().init(app.handle().clone());
             app.state::<youtube_auth::YoutubeAuthState>().init(app.handle().clone());
+            // 自動の試験用のビルドかどうかを、窓を作る前に決める (メインの窓の設定は、すぐ下で作るときにそのまま使われる)
+            let main_visible = app.config().app.windows.iter().find(|w| w.label == "main").map(|w| w.visible);
+            HIDE_WINDOWS_FOR_TESTS.store(
+                decide_hide_windows_for_tests(&app.config().identifier, main_visible),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             // メインウィンドウは tauri.conf.json で "create": false にしておき、ここで作る。
             // 設定ファイルからでは WebView2 のデータフォルダを AppData 配下にしか指定できないため
             if app.get_webview_window("main").is_none() {
@@ -6934,6 +6960,22 @@ mod image_dns_tests {
 #[cfg(test)]
 mod window_guard_tests {
     use super::*;
+
+    #[test]
+    fn windows_are_hidden_only_in_a_test_build_made_with_the_hidden_main_window() {
+        // 確認用の識別子で、メインの窓が「表示しない」設定のときだけ
+        assert!(decide_hide_windows_for_tests("io.livefake.browser.test", Some(false)));
+        // 確認用の識別子でも、ふつうの設定 (目で見る確認用のビルド) では出す
+        assert!(!decide_hide_windows_for_tests("io.livefake.browser.test", Some(true)));
+        // 配布する版の識別子では、設定がどうであっても出す
+        assert!(!decide_hide_windows_for_tests("io.livefake.browser", Some(false)));
+        assert!(!decide_hide_windows_for_tests("io.livefake.browser", Some(true)));
+        // 識別子の途中に .test があるだけでは当てはまらない / メインの窓の設定が無いときも出す
+        assert!(!decide_hide_windows_for_tests("io.livefake.test.browser", Some(false)));
+        assert!(!decide_hide_windows_for_tests("io.livefake.browser.test", None));
+        // 起動の前 (何も決めていない) は、出す
+        assert!(!HIDE_WINDOWS_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed));
+    }
 
     #[test]
     fn main_may_call_everything_and_sub_windows_only_their_list() {
