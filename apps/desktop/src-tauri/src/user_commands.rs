@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn local_links_are_not_passed() {
         let mut v = vals();
-        for ok in ["http://219.63.92.180:25565/", "http://59.147.5.178:8888/", "http://mudai.duckdns.org:8400", "https://example.com/x"] {
+        for ok in ["http://219.63.92.180:25565/", "http://59.147.5.178:8888/", "http://live.example.net:8400", "https://example.com/x"] {
             v.link = Some(ok.into());
             assert!(substitute("$LINK", &v).is_ok(), "{ok} は渡す");
         }

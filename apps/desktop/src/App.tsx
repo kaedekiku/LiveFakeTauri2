@@ -2191,6 +2191,33 @@ export default function App() {
   // 自動で追加した ID と、そのきっかけの単語 (今日の分)。今日手で外した ID は自動では入れ直さない
   const [whitelistAuto, setWhitelistAuto] = useState<Record<string, string>>({});
   const [whitelistRemoved, setWhitelistRemoved] = useState<string[]>([]);
+  // 自動追加は 1 回の巡回で何度も呼ばれるので、描画を待たずに今の中身を見られるようにする
+  const whitelistAutoRef = useRef<Record<string, string>>({});
+  whitelistAutoRef.current = whitelistAuto;
+  const whitelistRemovedRef = useRef<string[]>([]);
+  whitelistRemovedRef.current = whitelistRemoved;
+  // 今の一覧がどの日 (日本時間) の分か。起動したまま日付が変わったら、一覧・自動追加の記録・今日外した ID を空にする
+  const whitelistDayRef = useRef(todayJst());
+  const rollWhitelistDay = () => {
+    const today = todayJst();
+    if (whitelistDayRef.current === today) return;
+    whitelistDayRef.current = today;
+    const had = Object.keys(broadcastWhitelistRef.current).length > 0 || whitelistRemovedRef.current.length > 0;
+    // この後の振り分け・自動追加で前の日の分を使わないよう、ref にもすぐ反映する
+    broadcastWhitelistRef.current = {};
+    whitelistAutoRef.current = {};
+    whitelistRemovedRef.current = [];
+    setBroadcastWhitelist({});
+    setWhitelistAuto({});
+    setWhitelistRemoved([]);
+    if (had) setStatus("日付が変わったので、配信ホワイトリストを空にしました");
+  };
+  const rollWhitelistDayRef = useRef(rollWhitelistDay);
+  rollWhitelistDayRef.current = rollWhitelistDay;
+  useEffect(() => {
+    const id = window.setInterval(() => rollWhitelistDayRef.current(), 15000);
+    return () => window.clearInterval(id);
+  }, []);
   const isValidWhitelistId = (id: string) => id.length > 0 && id.length <= 64 && !/\s/.test(id);
   useEffect(() => {
     let cancelled = false;
@@ -2216,17 +2243,19 @@ export default function App() {
     const ids = Object.keys(broadcastWhitelist);
     const auto: Record<string, string> = {};
     for (const id of ids) if (whitelistAuto[id]) auto[id] = whitelistAuto[id];
-    saveToFile("viewer-whitelist.json", { date: todayJst(), ids, auto, removed: whitelistRemoved });
+    saveToFile("viewer-whitelist.json", { date: whitelistDayRef.current, ids, auto, removed: whitelistRemoved });
   }, [broadcastWhitelist, whitelistAuto, whitelistRemoved]);
   const addToWhitelist = (ids: string[]) => {
     const valid = ids.map((x) => x.trim().replace(/^ID:/i, "")).filter(isValidWhitelistId);
     if (valid.length === 0) return 0;
+    rollWhitelistDay();
     setBroadcastWhitelist((prev) => { const next = { ...prev }; for (const id of valid) next[id] = true; return next; });
     setWhitelistAuto((prev) => { const next = { ...prev }; for (const id of valid) delete next[id]; return next; });
     setWhitelistRemoved((prev) => prev.filter((x) => !valid.includes(x)));
     return valid.length;
   };
   const removeFromWhitelist = (id: string) => {
+    rollWhitelistDay();
     setBroadcastWhitelist((prev) => { const next = { ...prev }; delete next[id]; return next; });
     setWhitelistAuto((prev) => { const next = { ...prev }; delete next[id]; return next; });
     setWhitelistRemoved((prev) => (prev.includes(id) ? prev : [...prev, id]));
@@ -2928,14 +2957,14 @@ export default function App() {
     if (!cfg.enabled) return;
     const words = cfg.words.split(/\r?\n/).map((w) => w.trim()).filter(Boolean);
     if (words.length === 0) return;
-    let count = Object.keys(whitelistAuto).length;
+    let count = Object.keys(whitelistAutoRef.current).length;
     const added: Record<string, string> = {};
     for (const a of arrivals) {
       if (count >= cfg.limit) break;
       if (a.isAbone || !a.id || isChatSource(viewerSourceOf(a.threadUrl))) continue;
       // タブの「ビュワー」のチェックを外したスレは対象にしない (「選んだスレを流す」のオン・オフには関係しない)
       if (isTabViewerOff(a.threadUrl)) continue;
-      if (broadcastWhitelistRef.current[a.id] || added[a.id] || whitelistRemoved.includes(a.id)) continue;
+      if (broadcastWhitelistRef.current[a.id] || added[a.id] || whitelistRemovedRef.current.includes(a.id)) continue;
       const hit = words.find((w) => ngMatch(w, a.plain));
       if (!hit) continue;
       added[a.id] = hit;
@@ -2946,6 +2975,7 @@ export default function App() {
     // この後のビュワーへの振り分けで通るよう、ref にもすぐ反映する
     broadcastWhitelistRef.current = { ...broadcastWhitelistRef.current, ...Object.fromEntries(ids.map((id) => [id, true as const])) };
     setBroadcastWhitelist((prev) => { const next = { ...prev }; for (const id of ids) next[id] = true; return next; });
+    whitelistAutoRef.current = { ...whitelistAutoRef.current, ...added };
     setWhitelistAuto((prev) => ({ ...prev, ...added }));
     setStatus(`配信ホワイトリストに自動で追加しました: ${ids.map((id) => `ID:${id}`).join(" ")}`);
   };
@@ -3034,6 +3064,7 @@ export default function App() {
       .finally(() => { arrivalWaitingRef.current--; });
   };
   const pushBroadcastArrivals = (arrivals: ArrivalItem[]) => {
+    rollWhitelistDay();
     applyWhitelistAutoAdd(arrivals);
     pushLatestArrivals(arrivals);
     pushViewerArrivals(arrivals);
@@ -3500,11 +3531,27 @@ export default function App() {
   };
 
   const persistIdHighlights = (next: IdHighlightMap) => {
-    setIdHighlights(next);
+    let data = next;
+    if (idHighlightDayRef.current !== todayStr()) {
+      // 日付が変わった直後の変更: 前の日の分は引き継がず、今変えた分だけを今日の分にする
+      const prev = idHighlightsRef.current;
+      data = Object.fromEntries(Object.entries(next).filter(([id, color]) => prev[id] !== color));
+      idHighlightDayRef.current = todayStr();
+    }
+    idHighlightsRef.current = data;
+    setIdHighlights(data);
     if (isTauriRuntime()) {
-      invoke("save_id_highlights", { data: { date: todayStr(), highlights: next } }).catch(() => {});
+      invoke("save_id_highlights", { data: { date: todayStr(), highlights: data } }).catch((e) => console.warn("save_id_highlights failed", e));
     }
   };
+  // ID ハイライトは当日限り。起動したまま日付が変わったときも空にする (起動したときの読み込みと同じ日付で比べる)
+  const idHighlightDayRef = useRef(todayStr());
+  const rollIdHighlightDayRef = useRef<() => void>(() => {});
+  rollIdHighlightDayRef.current = () => { if (idHighlightDayRef.current !== todayStr()) persistIdHighlights({}); };
+  useEffect(() => {
+    const id = window.setInterval(() => rollIdHighlightDayRef.current(), 15000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const persistTextHighlights = (next: TextHighlight[]) => {
     setTextHighlights(next);
@@ -4621,14 +4668,12 @@ export default function App() {
     // Twitch・YouTube のタブはチャットを受信して積むので、巡回はしない
     if (!isTauriRuntime() || isChatUrl(tabUrl) || isLogUrl(tabUrl)) return; // ログのタブも巡回しない (読むだけ)
     try {
-      const cached = tabCacheRef.current.get(tabUrl);
-      const prevResponses = cached?.responses ?? [];
-      const prevCount = prevResponses.length;
+      const prevResponses = tabCacheRef.current.get(tabUrl)?.responses ?? [];
       // Differential fetch: pass last known response_no so backend returns only new responses.
       // ID が付いていない古いしたらばキャッシュ (rawmode 時代) は書き込み回数を数えられないので、一度だけ全件取り直して
       // キャッシュを置き換える (新着として扱うのは既知の最終レス番号より後のものだけ)。ID 非表示の板で毎回全件取らないよう 1 回限り
-      const lastKnownNo = prevCount > 0 ? prevResponses[prevCount - 1].responseNo : undefined;
-      const fullRefetch = prevCount > 0 && cacheLacksIds(tabUrl, prevResponses) && !idRefetchDoneRef.current.has(tabUrl);
+      const lastKnownNo = prevResponses.length > 0 ? prevResponses[prevResponses.length - 1].responseNo : undefined;
+      const fullRefetch = prevResponses.length > 0 && cacheLacksIds(tabUrl, prevResponses) && !idRefetchDoneRef.current.has(tabUrl);
       const lastResNo = fullRefetch ? undefined : lastKnownNo;
       const result = await invoke<{ responses: ThreadResponseItem[]; title: string | null }>(
         "fetch_thread_responses_command",
@@ -4637,12 +4682,28 @@ export default function App() {
       const fetched = result.responses;
       markBoardFetch(tabUrl, true);
       if (fullRefetch) idRefetchDoneRef.current.add(tabUrl);
-      const newRows = fullRefetch ? fetched.filter((r) => r.responseNo > (lastKnownNo ?? 0)) : fetched;
-      // Merge: full list = previous cached + new rows (全件取り直しのときは取得結果で置き換え)
-      const rows = fullRefetch ? fetched : lastResNo != null ? [...prevResponses, ...fetched] : fetched;
+      // 新着かどうかは、取得が終わった今の記録で決める。取りに行く前の記録で決めると、待っている間に別の取得
+      // (重なった巡回・手での再読み込み) が流したレスを、もう一度流してしまう
+      const cached = tabCacheRef.current.get(tabUrl);
+      const nowResponses = cached?.responses ?? [];
+      const prevCount = nowResponses.length;
+      // 差分だけを頼んだのに、待っている間に記録が消えた (タブを閉じた・キャッシュを消した) ときは、つなぐ相手が無いので捨てる
+      if (lastResNo != null && prevCount === 0) return;
+      const nowLastNo = prevCount > 0 ? nowResponses[prevCount - 1].responseNo : 0;
+      const newRows = fetched.filter((r) => r.responseNo > nowLastNo);
+      // Merge: full list = previous cached + new rows (全件を取ったときは取得結果で置き換え。ただし、待っている間に先へ進んだ分は残す)
+      const fetchedLastNo = fetched.length > 0 ? fetched[fetched.length - 1].responseNo : 0;
+      const rows = lastResNo != null || fetched.length === 0
+        ? [...nowResponses, ...newRows]
+        : [...fetched, ...nowResponses.filter((r) => r.responseNo > fetchedLastNo)];
       if (rows.length === 0) return;
       // 位置の記録 (最下部にいたか・上端のレス) は引き継ぐ (落とすと、最下部を見ていたタブへ戻ったときに最下部へ行かない)
       tabCacheRef.current.set(tabUrl, { responses: rows, selectedResponse: cached?.selectedResponse ?? 1, scrollResponseNo: cached?.scrollResponseNo, scrollOffset: cached?.scrollOffset, scrollAtBottom: cached?.scrollAtBottom, newResponseStart: cached?.newResponseStart });
+      // 待っている間にこのタブが表になっていたら、表示にも出す (記録だけ進めると、次に新着が来るまで表示されない)
+      if (newRows.length > 0 && threadTabsRef.current[activeTabIndexRef.current]?.threadUrl === tabUrl) {
+        if (autoScrollEnabledRef.current) pendingAutoScrollRef.current = true;
+        setFetchedResponses(rows);
+      }
       // 掲示板のログ: 裏のタブで取得した分も書き足す (書けた最後のレス番号より後だけ。表のタブに戻ったときに抜けないように)
       writeBoardLog(tabUrl, result.title ?? tabTitle, rows);
       if (newRows.length === 0 && prevCount > 0) return; // no new responses
@@ -4784,11 +4845,17 @@ export default function App() {
     setResponseListProbe("running...");
     if (!opts?.keepSelection) setResponsesLoading(true);
     try {
+      const entryAtStart = tabCacheRef.current.get(url);
       const result = await invoke<{ responses: ThreadResponseItem[]; title: string | null }>("fetch_thread_responses_command", {
         threadUrl: url,
         limit: null,
       });
-      const rows = result.responses;
+      // 待っている間に別の取得が先へ進めていて、この結果のほうが古いときは、今の記録を使う
+      // (古い結果で記録を戻すと、次の取得で、流し終えたレスをもう一度新着として流してしまう)
+      const lastNoOf = (list: ThreadResponseItem[]) => (list.length > 0 ? list[list.length - 1].responseNo : 0);
+      const entryNow = tabCacheRef.current.get(url);
+      const outdated = !!entryNow && entryNow !== entryAtStart && result.responses.length > 0 && lastNoOf(result.responses) < lastNoOf(entryNow.responses);
+      const rows = outdated ? entryNow.responses : result.responses;
       markBoardFetch(url, true);
       const fetchedTitle = result.title ? decodeHtmlEntities(result.title) : null;
       // Update tab title if server returned a real title (e.g. from read.cgi HTML)
@@ -4806,6 +4873,43 @@ export default function App() {
       markMyPostIfFound(url, rows);
       // 掲示板のログ: 取得のたびに書き足す (新しいレスが無いときも。この起動で初めてなら、スレ全体を渡す)
       writeBoardLog(url, fetchedTitle ?? threadTabsRef.current.find((t) => t.threadUrl === url)?.title ?? "", rows);
+      // 届いた新着を、新着レスペイン・ビュワー・OBS 表示・字幕・読み上げへ流す
+      const announceArrivals = () => {
+        const arrivalTitle = fetchedTitle
+          ?? threadTabs.find((t) => t.threadUrl === url)?.title
+          ?? fetchedThreads.find((t) => t.threadUrl === url)?.title
+          ?? url;
+        const newRows = rows.slice(prevCount);
+        inArrivalOrder(() => newRows
+          .filter((r) => showsArrivalResNo(url, r.responseNo))
+          .filter((r) => getNgResult({ name: r.name, mail: r.mail, time: r.dateAndId, text: r.body.replace(/<[^>]*>/g, "") }, url)?.mode !== "hide")
+          .map((r) => makeArrival(r, arrivalTitle, url, rows)), (arrivals) => {
+        // Add to new arrivals pane when autoReload is ON
+        if (autoRefreshEnabled && arrivals.length > 0) {
+          const queueWasEmpty = arrivalQueueRef.current.length === 0;
+          if (!outputBlocked()) arrivalQueueRef.current.push(...arrivals); // 出力を止めている間 (止めている間に受け取ったもの) は新着レスペインにも積まない
+          setArrivalQueueCount(arrivalQueueRef.current.length);
+          pushBroadcastArrivals(arrivals);
+          if (!arrivalPausedRef.current && !arrivalTimerRef.current && (currentArrivalItemRef.current === null || queueWasEmpty)) {
+            advanceToNextArrival();
+          }
+        }
+        // Update subtitle directly only on manual refresh (auto-refresh uses queue via advanceToNextArrival)
+        if (arrivals.length > 0 && !autoRefreshEnabled) {
+          const latest = arrivals[arrivals.length - 1];
+          subtitleUpdate({ threadTitle: latest.threadTitle, responseNo: latest.responseNo, name: latest.name, mail: latest.mail, id: latest.id, date: latest.time, body: latest.text, idSeq: latest.idSeq, idCount: latest.idCount }, latest);
+        }
+        // TTS: 5ch の1001番 (定型文) は読まない。したらば・JPNKN は番号で除外しない
+        if (ttsEnabled && ttsMode !== "off") {
+          const site = detectSiteType(url);
+          for (const a of arrivals) {
+            if (!speaksResNo(url, a.responseNo)) continue;
+            const prefix = speakPrefixFor(site, a.responseNo, a.name);
+            ttsSpeakBoardArrival(a, prefix);
+          }
+        }
+        });
+      };
       // 取得している間に別のタブへ切り替えていたら、そのタブの記録だけ新しくして、今の表示・位置・新着の印は動かさない
       // (そのまま進むと、表示中のタブに前のタブのレスを出し、最下部へ動かしてしまう)
       // 表示中のタブが無い (全部閉じた) ときも同じ (閉じたタブのレスを出さない)
@@ -4818,6 +4922,8 @@ export default function App() {
             : { responses: rows, selectedResponse: rows.length > 0 ? rows[0].responseNo : 1 });
           invoke("save_thread_cache", { threadUrl: url, title: fetchedTitle ?? threadTabsRef.current.find((t) => t.threadUrl === url)?.title ?? "", responsesJson: JSON.stringify(rows) })
             .catch((e) => console.warn("save_thread_cache failed", e));
+          // 表示は動かさないが、届いた新着は流す (記録だけ進めると、次の取得では新着にならず、どこにも流れない)。閉じたタブの分は流さない
+          if (prevCount > 0 && threadTabsRef.current.some((t) => t.threadUrl === url)) announceArrivals();
         }
         setResponseListProbe(`ok rows=${rows.length} (tab changed; display kept)`);
         return;
@@ -4892,40 +4998,7 @@ export default function App() {
         setNewResponseStart(prevCount + 1);
         setStatus(`新着 ${rows.length - prevCount} レス (${rows.length})`);
         // Update new arrival pane
-        const arrivalTitle = fetchedTitle
-          ?? threadTabs.find((t) => t.threadUrl === url)?.title
-          ?? fetchedThreads.find((t) => t.threadUrl === url)?.title
-          ?? url;
-        const newRows = rows.slice(prevCount);
-        inArrivalOrder(() => newRows
-          .filter((r) => showsArrivalResNo(url, r.responseNo))
-          .filter((r) => getNgResult({ name: r.name, mail: r.mail, time: r.dateAndId, text: r.body.replace(/<[^>]*>/g, "") }, url)?.mode !== "hide")
-          .map((r) => makeArrival(r, arrivalTitle, url, rows)), (arrivals) => {
-        // Add to new arrivals pane when autoReload is ON
-        if (autoRefreshEnabled && arrivals.length > 0) {
-          const queueWasEmpty = arrivalQueueRef.current.length === 0;
-          if (!outputBlocked()) arrivalQueueRef.current.push(...arrivals); // 出力を止めている間 (止めている間に受け取ったもの) は新着レスペインにも積まない
-          setArrivalQueueCount(arrivalQueueRef.current.length);
-          pushBroadcastArrivals(arrivals);
-          if (!arrivalPausedRef.current && !arrivalTimerRef.current && (currentArrivalItemRef.current === null || queueWasEmpty)) {
-            advanceToNextArrival();
-          }
-        }
-        // Update subtitle directly only on manual refresh (auto-refresh uses queue via advanceToNextArrival)
-        if (arrivals.length > 0 && !autoRefreshEnabled) {
-          const latest = arrivals[arrivals.length - 1];
-          subtitleUpdate({ threadTitle: latest.threadTitle, responseNo: latest.responseNo, name: latest.name, mail: latest.mail, id: latest.id, date: latest.time, body: latest.text, idSeq: latest.idSeq, idCount: latest.idCount }, latest);
-        }
-        // TTS: 5ch の1001番 (定型文) は読まない。したらば・JPNKN は番号で除外しない
-        if (ttsEnabled && ttsMode !== "off") {
-          const site = detectSiteType(url);
-          for (const a of arrivals) {
-            if (!speaksResNo(url, a.responseNo)) continue;
-            const prefix = speakPrefixFor(site, a.responseNo, a.name);
-            ttsSpeakBoardArrival(a, prefix);
-          }
-        }
-        });
+        announceArrivals();
       } else {
         setNewResponseStart(null);
         setStatus(`responses loaded: ${rows.length}`);
@@ -5833,11 +5906,16 @@ export default function App() {
     const mail = typeof data.mail === "string" ? data.mail : "";
     const body = typeof data.body === "string" ? data.body : "";
     const subject = typeof data.subject === "string" ? data.subject : "";
-    // 開いたときに固定したスレ (composePopupTargetRef) を使う。無ければ現在のタブにフォールバック
-    const postTargetUrl = composePopupTargetRef.current?.url ?? (threadTabs[activeTabIndex]?.threadUrl ?? threadUrl);
     const reportResult = (ok: boolean, message: string) => {
-      if (isTauriRuntime()) void invoke("compose_popup_result", { ok, message }).catch(() => {});
+      if (isTauriRuntime()) void invoke("compose_popup_result", { ok, message }).catch((e) => console.warn("compose_popup_result failed", e));
     };
+    // 開いたときに固定したスレ (composePopupTargetRef) へだけ送る。分からないとき (画面を読み込み直したあとなど) に
+    // 表示中のタブへ送ると、別のスレに書き込むことがあるので、送らずに知らせる
+    const postTargetUrl = composePopupTargetRef.current?.url;
+    if (!postTargetUrl) {
+      reportResult(false, "書き込み先のスレが分からないため、送信しませんでした。本文を控えてからこのウィンドウを閉じ、スレを表示して開き直してください");
+      return;
+    }
     if (mode === "new_thread") {
       const boardUrl = getBoardUrlFromThreadUrl(postTargetUrl.trim()) || postTargetUrl.trim();
       try {
@@ -5861,9 +5939,9 @@ export default function App() {
             return next;
           });
         }
-        openThreadInTab(r.threadUrl, subject);
-        void fetchResponsesFromCurrent(r.threadUrl);
-        void refreshThreadListSilently();
+        latestActionsRef.current.openThreadInTab(r.threadUrl, subject);
+        void latestActionsRef.current.fetchResponsesFromCurrent(r.threadUrl);
+        void latestActionsRef.current.refreshThreadListSilently();
         if (isTauriRuntime()) void invoke("compose_popup_hide").catch(() => {});
       } catch (error) {
         reportResult(false, `Error: ${String(error)}`);
@@ -5874,7 +5952,7 @@ export default function App() {
       const result = await invoke<string>("post_reply_multisite", { threadUrl: postTargetUrl, from: name || null, mail: mail || null, message: body });
       recordPostHistory(postTargetUrl, threadTabs.find((t) => t.threadUrl === postTargetUrl)?.title ?? "", "reply", body, true);
       void result;
-      await applyPostSuccessBookkeeping(postTargetUrl.trim(), name, body);
+      await latestActionsRef.current.applyPostSuccessBookkeeping(postTargetUrl.trim(), name, body);
       if (isTauriRuntime()) void invoke("compose_popup_hide").catch(() => {});
     } catch (error) {
       const msg = String(error);
@@ -5882,6 +5960,14 @@ export default function App() {
       reportResult(false, `NG: ${msg}`);
     }
   };
+
+  // 送信などの返事を待ってから呼ぶ処理は、この ref を通す。待つ前の描画の関数をそのまま呼ぶと、待っている間に変わった
+  // タブの一覧・NG・自動更新などの設定が効かない (開いているタブを古い一覧で上書きしてしまう)
+  const latestActionsRef = useRef({ openThreadInTab, fetchResponsesFromCurrent, refreshThreadListSilently, applyPostSuccessBookkeeping });
+  latestActionsRef.current = { openThreadInTab, fetchResponsesFromCurrent, refreshThreadListSilently, applyPostSuccessBookkeeping };
+  // イベントの受け口は最初の描画時に1回だけ登録するので、この ref を通して呼ぶ
+  const composePopupSubmitRef = useRef(handleComposePopupSubmit);
+  composePopupSubmitRef.current = handleComposePopupSubmit;
 
   // 浮遊ウィンドウが開いていればそちらへ引用を転送し、無ければ従来どおり下部パネルへ追記する
   const forwardQuoteToComposePopup = (line: string): boolean => {
@@ -6572,7 +6658,7 @@ export default function App() {
           setShowNewThreadDialog(false);
           setNewThreadResult(null);
           if (newUrl) {
-            openThreadInTab(newUrl, newThreadSubject);
+            latestActionsRef.current.openThreadInTab(newUrl, newThreadSubject);
             void fetchThreadListFromCurrent(boardUrl);
           } else {
             void fetchThreadListFromCurrent(boardUrl);
@@ -9334,7 +9420,7 @@ export default function App() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<{ mode?: unknown; name?: unknown; mail?: unknown; body?: unknown; subject?: unknown }>("compose-popup-submit", (ev) => {
-      void handleComposePopupSubmit(ev.payload ?? {});
+      void composePopupSubmitRef.current(ev.payload ?? {});
     }).then((fn) => { if (disposed) fn(); else unlisten = fn; }).catch((e) => console.warn("compose-popup-submit listen failed", e));
     return () => { disposed = true; if (unlisten) unlisten(); };
   }, []);
@@ -9898,17 +9984,28 @@ export default function App() {
   // (読み上げのオン・オフと読み上げ方、ホワイトリストの自動追加の設定・今日外した ID など) が巡回に届かなかった。
   // 毎回の描画で入れ替える ref を通して呼び、いつも今の設定で取得する。タイマーを作り直すきっかけ (依存の並び) は変えない
   const autoRefreshTickRef = useRef<() => void>(() => {});
+  // 自動更新で取りに行っている最中のスレ (始めた時刻)。前の取得が終わるまで、同じスレを重ねて取りに行かない
+  // (パソコンが重いとき・回線が遅いときに取得がたまり、あとで一度に走るのを防ぐ)。返事がずっと来ないときは 2 分であきらめて取り直す
+  const autoFetchBusyRef = useRef<Map<string, number>>(new Map());
+  const fetchIfIdle = async (key: string, run: () => Promise<void>) => {
+    const busy = autoFetchBusyRef.current;
+    const startedAt = performance.now();
+    const since = busy.get(key);
+    if (since !== undefined && startedAt - since < 120000) return;
+    busy.set(key, startedAt);
+    try { await run(); } finally { if (busy.get(key) === startedAt) busy.delete(key); }
+  };
   autoRefreshTickRef.current = () => {
     // Fetch active tab responses (with UI update)
-    void fetchResponsesFromCurrent(undefined, { keepSelection: true });
+    void fetchIfIdle(threadUrl.trim(), () => fetchResponsesFromCurrent(undefined, { keepSelection: true }));
     // Fetch all background tabs silently
     const activeUrl = threadTabs[activeTabIndex]?.threadUrl;
     for (const tab of threadTabs) {
       if (tab.threadUrl !== activeUrl) {
-        void fetchBackgroundTabResponses(tab.threadUrl, tab.title);
+        void fetchIfIdle(tab.threadUrl, () => fetchBackgroundTabResponses(tab.threadUrl, tab.title));
       }
     }
-    void refreshThreadListSilently();
+    void fetchIfIdle(`list:${activeBoardUrlRef.current || threadUrl}`, refreshThreadListSilently);
   };
   useEffect(() => {
     if (!autoRefreshEnabled || !isTauriRuntime()) return;
