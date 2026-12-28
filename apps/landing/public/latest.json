@@ -1,11 +1,11 @@
 {
-  "version": "0.0.137",
-  "released_at": "2026-12-24T09:48:40Z",
-  "download_page_url": "https://github.com/kaedekiku/LiveFakeTauri2/releases/tag/v0.0.137",
+  "version": "0.0.138",
+  "released_at": "2026-12-28T12:15:27Z",
+  "download_page_url": "https://github.com/kaedekiku/LiveFakeTauri2/releases/tag/v0.0.138",
   "platforms": {
     "windows-x64": {
-      "sha256": "e90711bcf2e51d886e8c8890b91c2a6346810973cd90088dfccda34685842b24",
-      "size": 7774661,
+      "sha256": "ead9615953a294816c9c7b6b2578aafaac87a3913c98a3a05508f9d98b399f0b",
+      "size": 7743668,
       "filename": "livefake-win-x64.zip"
     }
   }
