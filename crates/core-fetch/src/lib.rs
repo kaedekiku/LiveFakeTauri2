@@ -2,7 +2,7 @@ use reqwest::cookie::{CookieStore, Jar};
 use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Command;
 use std::sync::{Arc, OnceLock, RwLock};
 use thiserror::Error;
@@ -149,14 +149,15 @@ pub async fn fetch_subject_threads(
     client: &Client,
     thread_url: &str,
     _limit: usize,
+    auto: bool,
 ) -> Result<Vec<SubjectThread>, FetchError> {
     let subject_url = resolve_subject_url_from_thread_url(thread_url)?;
-    let response = client.get(receive_url(&subject_url)).send().await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(FetchError::HttpStatus(status));
+    let sent_url = receive_url(&subject_url);
+    let got = get_if_changed(client, &sent_url, auto).await?;
+    let Some(bytes) = got.body else { return Err(FetchError::HttpStatus(got.status)); };
+    if !got.not_modified && !bytes.is_empty() {
+        remember_body(&sent_url, got.etag, &bytes);
     }
-    let bytes = read_body(response).await?;
     let (decoded, _, _) = SHIFT_JIS.decode(&bytes);
     let body = decoded.into_owned();
 
@@ -1491,26 +1492,135 @@ fn responses_from_dat_bytes(bytes: &[u8], limit: usize) -> (Vec<ThreadResponse>,
     (out, dat_title)
 }
 
-/// Returns (responses, optional_title). Title is only set when fetched from read.cgi HTML fallback.
+/// 前に取った本文の控え。自動更新で「前に取ったものから変わったか」を尋ねるときに使う (メモリの中だけ)。
+struct KeptBody {
+    etag: String,
+    body: Vec<u8>,
+    /// 本文をまるごと受け取った時刻。変わっていないと言われても進めない
+    full_at: std::time::Instant,
+}
+
+/// 控えを使う長さ。これを過ぎたら、変わっていなくても一度まるごと取り直す (万一の取りこぼしが残り続けないように)
+const KEEP_BODY_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+/// 控える数と、1 つの大きさの上限 (メモリを使いすぎないように。超えるものは控えず、毎回まるごと取る)
+const KEEP_BODY_MAX: usize = 64;
+const KEEP_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// 鍵は実際に送ったアドレス (プロキシの設定を変えると変わるので、別の経路で取った控えを使わない)
+fn kept_bodies() -> std::sync::MutexGuard<'static, HashMap<String, KeptBody>> {
+    static KEPT: OnceLock<std::sync::Mutex<HashMap<String, KeptBody>>> = OnceLock::new();
+    KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn remember_body(sent_url: &str, etag: Option<String>, body: &[u8]) {
+    let mut kept = kept_bodies();
+    kept.retain(|_, k| k.full_at.elapsed() < KEEP_BODY_FOR);
+    kept.remove(sent_url);
+    let Some(etag) = etag else { return };
+    if body.len() > KEEP_BODY_MAX_BYTES {
+        return;
+    }
+    if kept.len() >= KEEP_BODY_MAX {
+        if let Some(oldest) = kept.iter().min_by_key(|(_, k)| k.full_at).map(|(u, _)| u.clone()) {
+            kept.remove(&oldest);
+        }
+    }
+    kept.insert(sent_url.to_string(), KeptBody { etag, body: body.to_vec(), full_at: std::time::Instant::now() });
+}
+
+struct Fetched {
+    status: reqwest::StatusCode,
+    /// 成功したときの本文。変わっていないと言われたときは、控えの本文 (まるごと取ったときと同じ中身)
+    body: Option<Vec<u8>>,
+    etag: Option<String>,
+    not_modified: bool,
+}
+
+/// 本文を取る。`auto` (自動更新) で控えがあるときは、控えから変わったときだけ中身を送ってもらう。
+/// 手で更新したときは、いつもまるごと取る
+async fn get_if_changed(client: &Client, sent_url: &str, auto: bool) -> Result<Fetched, FetchError> {
+    let kept = if auto {
+        kept_bodies().get(sent_url).filter(|k| k.full_at.elapsed() < KEEP_BODY_FOR).map(|k| (k.etag.clone(), k.body.clone()))
+    } else {
+        None
+    };
+    let mut request = client.get(sent_url);
+    if let Some((etag, _)) = &kept {
+        request = request.header("If-None-Match", etag.as_str());
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    if let (reqwest::StatusCode::NOT_MODIFIED, Some((etag, body))) = (status, kept) {
+        return Ok(Fetched { status, body: Some(body), etag: Some(etag), not_modified: true });
+    }
+    if !status.is_success() {
+        return Ok(Fetched { status, body: None, etag: None, not_modified: false });
+    }
+    let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).filter(|v| !v.is_empty() && v.len() <= 256).map(str::to_string);
+    let body = read_body(response).await?;
+    Ok(Fetched { status, body: Some(body), etag, not_modified: false })
+}
+
+/// 5ch のスレの取り方
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThreadFetchMode {
+    /// 自動更新での取得。変わったときだけ中身を取り、サーバーの不調 (5xx) のときに HTML のページを続けて取りに行かない
+    pub auto: bool,
+    /// dat があるかだけを確かめる (落ちたとみなしたスレの確かめ直し。HTML のページは取らない)
+    pub dat_only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreadFetch {
+    pub responses: Vec<ThreadResponse>,
+    pub title: Option<String>,
+    /// dat が無くなっている (落ちたスレ)。サーバーの不調や、断られただけのときは false
+    pub gone: bool,
+    pub not_modified: bool,
+}
+
+/// 5ch のスレを読む。dat が無ければ read.cgi の HTML (過去ログ) から読む
 pub async fn fetch_thread_responses(
     client: &Client,
     thread_url: &str,
     limit: usize,
-) -> Result<(Vec<ThreadResponse>, Option<String>), FetchError> {
-    let dat_url = resolve_dat_url_from_thread_url(thread_url)?;
-    let response = client.get(receive_url(&dat_url)).send().await?;
-    let status = response.status();
+    mode: ThreadFetchMode,
+) -> Result<ThreadFetch, FetchError> {
+    let dat_url = receive_url(&resolve_dat_url_from_thread_url(thread_url)?);
+    fetch_thread_from(client, &dat_url, &receive_url(thread_url), limit, mode).await
+}
 
-    if status.is_success() {
-        let bytes = read_body(response).await?;
-        let (out, dat_title) = responses_from_dat_bytes(&bytes, limit);
+async fn fetch_thread_from(
+    client: &Client,
+    dat_url: &str,
+    html_url: &str,
+    limit: usize,
+    mode: ThreadFetchMode,
+) -> Result<ThreadFetch, FetchError> {
+    let got = get_if_changed(client, dat_url, mode.auto).await?;
+    if let Some(bytes) = got.body {
+        let (out, title) = responses_from_dat_bytes(&bytes, limit);
         if !out.is_empty() {
-            return Ok((out, dat_title));
+            if !got.not_modified {
+                remember_body(dat_url, got.etag, &bytes);
+            }
+            return Ok(ThreadFetch { responses: out, title, gone: false, not_modified: got.not_modified });
         }
+    }
+    // 断られた (403・429) のとサーバーの不調 (5xx) は、dat が無くなったのとは分ける
+    // 断られたときは、手での更新でも HTML のページを続けて取りに行かない (断られているサーバーへ、すぐ次を頼まない)
+    let refused = matches!(got.status.as_u16(), 403 | 429);
+    // 落ちたスレの dat は 404 (直接) か、行き先の無い 302 (プロキシ経由) で返る。中身が読めなかっただけの 200 は含めない
+    let gone = matches!(got.status.as_u16(), 404 | 410) || got.status.is_redirection();
+    if refused || (got.status.is_server_error() && (mode.auto || mode.dat_only)) {
+        return Err(FetchError::HttpStatus(got.status));
+    }
+    if mode.dat_only {
+        return Ok(ThreadFetch { responses: Vec::new(), title: None, gone, not_modified: false });
     }
 
     // Fallback: fetch read.cgi HTML (for archived/過去ログ threads)
-    let html_response = client.get(receive_url(thread_url)).send().await?;
+    let html_response = client.get(html_url).send().await?;
     if !html_response.status().is_success() {
         return Err(FetchError::HttpStatus(html_response.status()));
     }
@@ -1531,13 +1641,14 @@ pub async fn fetch_thread_responses(
         (result_utf8.entries, result_utf8.title)
     };
 
-    Ok((entries.into_iter().enumerate().take(limit).map(|(i, e)| ThreadResponse {
+    let responses = entries.into_iter().enumerate().take(limit).map(|(i, e)| ThreadResponse {
         response_no: (i + 1) as u32,
         name: e.name,
         mail: e.mail,
         date_and_id: e.date_and_id,
         body: e.body,
-    }).collect(), title))
+    }).collect();
+    Ok(ThreadFetch { responses, title, gone, not_modified: false })
 }
 
 // ---------------------------------------------------------------------------
@@ -2829,6 +2940,7 @@ pub async fn submit_post_finalize_from_confirm(
 #[cfg(test)]
 mod tests {
     use super::{gunzip_if_needed, read_body, responses_from_dat_bytes, Client, MAX_INFLATED_BODY, SHIFT_JIS};
+    use super::{fetch_thread_from, kept_bodies, Arc, FetchError, ThreadFetch, ThreadFetchMode, KEEP_BODY_FOR};
     use super::{
         content_type_is_html, cookie_names_for_url, decode_html_entities, detect_meta_charset,
         detect_site_type, extract_bbsmenu_hosts, extract_tweet_id, is_allowed_url, is_public_ip,
@@ -3553,6 +3665,126 @@ mod tests {
         assert_eq!(raw, body);
         let got = read_body(client.get(format!("http://{addr}/x.dat")).send().await.unwrap()).await.unwrap();
         assert_eq!(got, b"1<>2<>3<>4<>5\n");
+    }
+
+    /// 決めた返事を順番に返す手元の受け口。届いた頼み (パスと If-None-Match) を控える
+    async fn scripted(replies: Vec<(&'static str, &'static str, String)>) -> (String, Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            for (status, headers, body) in replies {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await { Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]), _ => break }
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                let inm = head.lines().find_map(|l| l.to_ascii_lowercase().starts_with("if-none-match:").then(|| l[14..].trim().to_string()));
+                log.lock().unwrap().push((path, inm));
+                let _ = sock.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        (base, seen)
+    }
+    fn plain_client() -> Client {
+        Client::builder().timeout(std::time::Duration::from_secs(30)).no_proxy().build().unwrap()
+    }
+    const AUTO: ThreadFetchMode = ThreadFetchMode { auto: true, dat_only: false };
+    const MANUAL: ThreadFetchMode = ThreadFetchMode { auto: false, dat_only: false };
+    const DAT_1: &str = "a<>sage<>2026/12/10(Thu) 12:00:01.00 ID:AAA<> one <>title\n";
+    const DAT_2: &str = "a<>sage<>2026/12/10(Thu) 12:00:01.00 ID:AAA<> one <>title\nb<>sage<>2026/12/10(Thu) 12:00:02.00 ID:BBB<> two <>\n";
+    const OLD_HTML: &str = "<html><head><title>old</title></head><body><div class=\"thread\"><dl class=\"thread\"><dt>1 ：<b>a</b>：2026/12/10(Thu) 12:00:01.00 ID:AAA<dd> one <br><br></dl></div></body></html>";
+
+    #[tokio::test]
+    async fn auto_fetch_asks_only_for_changes_and_returns_the_same_rows() {
+        let (base, seen) = scripted(vec![
+            ("200 OK", "ETag: \"v1\"\r\n", DAT_1.into()),
+            ("304 Not Modified", "", String::new()),
+            ("200 OK", "ETag: \"v2\"\r\n", DAT_2.into()),
+            ("304 Not Modified", "", String::new()),
+            ("200 OK", "ETag: \"v2\"\r\n", DAT_2.into()),
+        ]).await;
+        let (c, dat, html) = (plain_client(), format!("{base}/b/dat/1.dat"), format!("{base}/html"));
+        let bodies = |t: &ThreadFetch| t.responses.iter().map(|r| (r.response_no, r.body.clone())).collect::<Vec<_>>();
+        let first = fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap();
+        let same = fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap();
+        assert!(!first.not_modified && same.not_modified && !same.gone);
+        assert_eq!((bodies(&first), &first.title), (bodies(&same), &same.title));
+        let grown = fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap();
+        assert_eq!(grown.responses.len(), 2);
+        assert_eq!(bodies(&fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap()), bodies(&grown));
+        // 手での更新は、控えがあってもまるごと取る
+        fetch_thread_from(&c, &dat, &html, 1000, MANUAL).await.unwrap();
+        let inm: Vec<_> = seen.lock().unwrap().iter().map(|(_, i)| i.clone()).collect();
+        let tag = |v: &str| Some(format!("\"{v}\""));
+        assert_eq!(inm, vec![None, tag("v1"), tag("v1"), tag("v2"), None]);
+    }
+
+    #[tokio::test]
+    async fn auto_fetch_takes_everything_again_when_the_copy_is_old() {
+        let (base, seen) = scripted(vec![("200 OK", "ETag: \"v1\"\r\n", DAT_1.into()), ("200 OK", "ETag: \"v1\"\r\n", DAT_1.into())]).await;
+        let (c, dat) = (plain_client(), format!("{base}/b/dat/1.dat"));
+        fetch_thread_from(&c, &dat, "", 1000, AUTO).await.unwrap();
+        let Some(old) = std::time::Instant::now().checked_sub(KEEP_BODY_FOR) else { return };
+        kept_bodies().get_mut(&dat).unwrap().full_at = old;
+        fetch_thread_from(&c, &dat, "", 1000, AUTO).await.unwrap();
+        assert!(seen.lock().unwrap().iter().all(|(_, inm)| inm.is_none()));
+    }
+
+    #[tokio::test]
+    async fn refused_or_failing_dat_does_not_ask_for_html() {
+        for status in ["403 Forbidden", "429 Too Many Requests", "502 Bad Gateway"] {
+            let (base, seen) = scripted(vec![(status, "", String::new()), (status, "", String::new()), ("200 OK", "", OLD_HTML.into())]).await;
+            let (c, dat, html) = (plain_client(), format!("{base}/b/dat/1.dat"), format!("{base}/html"));
+            assert!(matches!(fetch_thread_from(&c, &dat, &html, 1000, AUTO).await, Err(FetchError::HttpStatus(_))), "{status}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{status}");
+            if !status.starts_with('5') {
+                // 断られたときは、手での更新でも続けて取りに行かない
+                assert!(matches!(fetch_thread_from(&c, &dat, &html, 1000, MANUAL).await, Err(FetchError::HttpStatus(_))), "{status}");
+                assert_eq!(seen.lock().unwrap().len(), 2, "{status}");
+                continue;
+            }
+            // サーバーの不調のときの手での更新は、今までどおり HTML から読む。落ちたスレとは扱わない
+            let t = fetch_thread_from(&c, &dat, &html, 1000, MANUAL).await.unwrap();
+            assert!(!t.gone && t.responses.len() == 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_dat_is_reported_as_gone() {
+        for status in ["404 Not Found", "302 Found"] {
+            let (base, seen) = scripted(vec![
+                (status, "", String::new()), ("200 OK", "", OLD_HTML.into()),
+                (status, "", String::new()),
+                ("200 OK", "", DAT_1.into()),
+                (status, "", String::new()), ("502 Bad Gateway", "", String::new()),
+            ]).await;
+            let (c, dat, html) = (plain_client(), format!("{base}/b/dat/1.dat"), format!("{base}/html"));
+            let t = fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap();
+            assert!(t.gone && t.responses.len() == 1, "{status}");
+            // 確かめ直しは dat だけを見る
+            let only = ThreadFetchMode { auto: true, dat_only: true };
+            assert!(fetch_thread_from(&c, &dat, &html, 1000, only).await.unwrap().gone);
+            assert!(!fetch_thread_from(&c, &dat, &html, 1000, only).await.unwrap().gone);
+            // HTML も取れなければ、落ちたスレとは決めずに失敗を返す
+            assert!(fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.is_err());
+            let paths: Vec<_> = seen.lock().unwrap().iter().map(|(p, _)| p.clone()).collect();
+            assert_eq!(paths, vec!["/b/dat/1.dat", "/html", "/b/dat/1.dat", "/b/dat/1.dat", "/b/dat/1.dat", "/html"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_ok_body_is_not_gone_and_not_kept() {
+        let (base, seen) = scripted(vec![("200 OK", "ETag: \"bad\"\r\n", String::new()), ("200 OK", "", OLD_HTML.into()), ("200 OK", "ETag: \"v1\"\r\n", DAT_1.into())]).await;
+        let (c, dat, html) = (plain_client(), format!("{base}/b/dat/1.dat"), format!("{base}/html"));
+        assert!(!fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap().gone);
+        fetch_thread_from(&c, &dat, &html, 1000, AUTO).await.unwrap();
+        assert!(seen.lock().unwrap().iter().all(|(_, inm)| inm.is_none()));
     }
 
     #[test]

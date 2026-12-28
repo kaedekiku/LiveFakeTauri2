@@ -1932,6 +1932,8 @@ export default function App() {
   const [ngWordRegexInput, setNgWordRegexInput] = useState(false);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(false);
+  const autoRefreshEnabledRef = useRef(false);
+  autoRefreshEnabledRef.current = autoRefreshEnabled;
   const [autoRefreshInterval, setAutoRefreshInterval] = useState(15);
   const [autoScrollEnabled, setAutoScrollEnabled] = useState(true);
   const autoScrollEnabledRef = useRef(true);
@@ -4667,6 +4669,8 @@ export default function App() {
   const fetchBackgroundTabResponses = async (tabUrl: string, tabTitle: string) => {
     // Twitch・YouTube のタブはチャットを受信して積むので、巡回はしない
     if (!isTauriRuntime() || isChatUrl(tabUrl) || isLogUrl(tabUrl)) return; // ログのタブも巡回しない (読むだけ)
+    const startedAt = Date.now();
+    let gone: boolean | null = null;
     try {
       const prevResponses = tabCacheRef.current.get(tabUrl)?.responses ?? [];
       // Differential fetch: pass last known response_no so backend returns only new responses.
@@ -4675,12 +4679,14 @@ export default function App() {
       const lastKnownNo = prevResponses.length > 0 ? prevResponses[prevResponses.length - 1].responseNo : undefined;
       const fullRefetch = prevResponses.length > 0 && cacheLacksIds(tabUrl, prevResponses) && !idRefetchDoneRef.current.has(tabUrl);
       const lastResNo = fullRefetch ? undefined : lastKnownNo;
-      const result = await invoke<{ responses: ThreadResponseItem[]; title: string | null }>(
+      const result = await invoke<{ responses: ThreadResponseItem[]; title: string | null; gone: boolean }>(
         "fetch_thread_responses_command",
-        { threadUrl: tabUrl, limit: null, sinceResNo: lastResNo ?? null }
+        { threadUrl: tabUrl, limit: null, sinceResNo: lastResNo ?? null, autoRefresh: true }
       );
       const fetched = result.responses;
+      gone = result.gone;
       markBoardFetch(tabUrl, true);
+      noteFetchOk(tabUrl, tabUrl, startedAt);
       if (fullRefetch) idRefetchDoneRef.current.add(tabUrl);
       // 新着かどうかは、取得が終わった今の記録で決める。取りに行く前の記録で決めると、待っている間に別の取得
       // (重なった巡回・手での再読み込み) が流したレスを、もう一度流してしまう
@@ -4737,22 +4743,29 @@ export default function App() {
     } catch (error) {
       // silent — background fetch failures are non-critical (接続の状態の一覧にだけ出す)
       markBoardFetch(tabUrl, false, String(error));
+      noteFetchFailed(tabUrl, tabUrl, tabTitle, String(error), startedAt);
+    } finally {
+      if (gone !== null) noteThreadGone(tabUrl, gone, tabTitle);
     }
   };
 
-  const refreshThreadListSilently = async () => {
+  const refreshThreadListSilently = async (opts?: { auto?: boolean }) => {
     const url = (activeBoardUrlRef.current || threadUrl).trim();
     if (!url || !isTauriRuntime()) return;
+    const startedAt = Date.now();
     try {
       const rows = await invoke<ThreadListItem[]>("fetch_thread_list", {
         threadUrl: url,
         limit: null,
+        autoRefresh: !!opts?.auto,
       });
+      noteFetchOk(`list:${url}`, url, startedAt);
       if (activeBoardUrlRef.current !== url) return;
       setFetchedThreads(rows);
       void loadReadStatusForBoard(url, rows);
-    } catch {
-      // silent refresh — ignore errors
+    } catch (error) {
+      // 一覧の表示はそのまま残す。失敗が続くときだけ、間隔を空けて知らせる
+      noteFetchFailed(`list:${url}`, url, "スレ一覧", String(error), startedAt);
     }
   };
 
@@ -4814,7 +4827,8 @@ export default function App() {
     setStatus(`お気に入りスレの新着を確認しました (${counts.size}/${favorites.threads.length}スレ)`);
   };
 
-  const fetchResponsesFromCurrent = async (targetThreadUrl?: string, opts?: { keepSelection?: boolean; resetScroll?: boolean }) => {
+  // auto は自動更新の巡回だけが付ける (手での更新・書き込みのあとの取得は、いつもまるごと取る)
+  const fetchResponsesFromCurrent = async (targetThreadUrl?: string, opts?: { keepSelection?: boolean; resetScroll?: boolean; auto?: boolean }) => {
     const url = (targetThreadUrl ?? threadUrl).trim();
     if (!url) return;
     // ログのタブは読むだけ (取得しない)。開いたときに読んだ分を表示する
@@ -4844,12 +4858,16 @@ export default function App() {
     }
     setResponseListProbe("running...");
     if (!opts?.keepSelection) setResponsesLoading(true);
+    const startedAt = Date.now();
+    let gone: boolean | null = null;
     try {
       const entryAtStart = tabCacheRef.current.get(url);
-      const result = await invoke<{ responses: ThreadResponseItem[]; title: string | null }>("fetch_thread_responses_command", {
+      const result = await invoke<{ responses: ThreadResponseItem[]; title: string | null; gone: boolean }>("fetch_thread_responses_command", {
         threadUrl: url,
         limit: null,
+        autoRefresh: !!opts?.auto,
       });
+      gone = result.gone;
       // 待っている間に別の取得が先へ進めていて、この結果のほうが古いときは、今の記録を使う
       // (古い結果で記録を戻すと、次の取得で、流し終えたレスをもう一度新着として流してしまう)
       const lastNoOf = (list: ThreadResponseItem[]) => (list.length > 0 ? list[list.length - 1].responseNo : 0);
@@ -4857,6 +4875,7 @@ export default function App() {
       const outdated = !!entryNow && entryNow !== entryAtStart && result.responses.length > 0 && lastNoOf(result.responses) < lastNoOf(entryNow.responses);
       const rows = outdated ? entryNow.responses : result.responses;
       markBoardFetch(url, true);
+      noteFetchOk(url, url, startedAt);
       const fetchedTitle = result.title ? decodeHtmlEntities(result.title) : null;
       // Update tab title if server returned a real title (e.g. from read.cgi HTML)
       if (fetchedTitle) {
@@ -5011,7 +5030,9 @@ export default function App() {
       setResponseListProbe(`error: ${msg}`);
       const isDatOchi = msg.includes("404") || msg.includes("Not Found") || msg.includes("HttpStatus");
       setStatus(isDatOchi ? `dat落ちまたは存在しないスレです` : `response load error: ${msg}`);
+      noteFetchFailed(url, url, threadTabsRef.current.find((t) => t.threadUrl === url)?.title ?? url, msg, startedAt);
     } finally {
+      if (gone !== null) noteThreadGone(url, gone, threadTabsRef.current.find((t) => t.threadUrl === url)?.title ?? url); // 最後のレスを流し終えてから外す
       if (!opts?.keepSelection) setResponsesLoading(false);
     }
   };
@@ -5051,6 +5072,73 @@ export default function App() {
     else { info.err = (err ?? "").slice(0, 200); info.errAt = Date.now(); }
     const hasErr = !!info.err && (!info.okAt || (info.errAt ?? 0) > info.okAt);
     if (hadErr !== hasErr) setConnVersion((v) => v + 1);
+  };
+
+  // ===== 自動更新の間隔を空ける・落ちたスレを外す (手での更新は、どちらにも止められない) =====
+  // 失敗が続いた取得 (鍵はスレの URL、スレ一覧は "list:" + 板の URL)。until を過ぎるまで自動更新では取りに行かない
+  type FetchHold = { fails: number; setAt: number; until: number };
+  const fetchHoldRef = useRef<Map<string, FetchHold>>(new Map());
+  // 429 (取得しすぎ) を返したサーバー (ホスト名ごと)。同じサーバーのスレとスレ一覧を、まとめて待たせる
+  const hostHoldRef = useRef<Map<string, FetchHold>>(new Map());
+  // dat が無くなったスレ。2 回続けて確かめたら stopped にし、checkAt のたびに dat があるかだけを確かめ直す
+  const goneThreadsRef = useRef<Map<string, { hits: number; stopped: boolean; checkAt: number }>>(new Map());
+  const GONE_RECHECK_MS = 10 * 60 * 1000;
+  const hostOfUrl = (url: string) => { try { return new URL(url).host; } catch { return ""; } };
+  const fetchHoldUntil = (key: string, url: string) => Math.max(fetchHoldRef.current.get(key)?.until ?? 0, hostHoldRef.current.get(hostOfUrl(url))?.until ?? 0);
+  const noteFetchOk = (key: string, url: string, startedAt: number) => {
+    // 失敗より前に始めた取得の成功では解かない (同時に頼んだほかのスレの返事で、待つのをやめてしまわないように)
+    let ended = false;
+    for (const [map, k] of [[fetchHoldRef.current, key], [hostHoldRef.current, hostOfUrl(url)]] as const) {
+      const hold = map.get(k);
+      if (!hold || startedAt < hold.setAt) continue;
+      map.delete(k);
+      if (hold.until > 0) ended = true;
+    }
+    if (ended) { setConnVersion((v) => v + 1); setStatus("掲示板を取得できるようになりました。自動更新の間隔を元に戻します"); }
+  };
+  const noteFetchFailed = (key: string, url: string, label: string, msg: string, startedAt: number) => {
+    const code = Number(/unexpected status: (\d{3})/.exec(msg)?.[1] ?? 0);
+    const busy = code === 429;
+    const [map, k] = busy ? [hostHoldRef.current, hostOfUrl(url)] as const : [fetchHoldRef.current, key] as const;
+    const prev = map.get(k);
+    if (prev && startedAt < prev.setAt) return; // 同じ巡回でまとめて断られた分は、1 回と数える
+    const fails = (prev?.fails ?? 0) + 1;
+    // 断られた (403・429) ときはすぐに 1 分から 5 分まで。ほかの失敗は一時的なことが多いので、3 回続いてから 30 秒〜2 分だけ空ける
+    const waitSec = busy || code === 403 ? Math.min(60 * 2 ** (fails - 1), 300) : fails < 3 ? 0 : Math.min(30 * 2 ** (fails - 3), 120);
+    const now = Date.now();
+    map.set(k, { fails, setAt: now, until: waitSec > 0 ? now + waitSec * 1000 : 0 });
+    if (waitSec === 0) return;
+    setConnVersion((v) => v + 1);
+    if (!autoRefreshEnabledRef.current) return;
+    setStatus(busy
+      ? `${k} に取得の回数が多すぎると断られたため、自動更新を約 ${waitSec} 秒待ちます`
+      : `${label} の取得${code === 403 ? "を断られた" : "に続けて失敗した"}ため、自動更新を約 ${waitSec} 秒待ちます`);
+  };
+  const noteThreadGone = (url: string, gone: boolean, label: string) => {
+    const map = goneThreadsRef.current;
+    const prev = map.get(url);
+    if (!gone) { if (prev) { map.delete(url); if (prev.stopped) setConnVersion((v) => v + 1); } return; }
+    const hits = (prev?.hits ?? 0) + 1;
+    const stopped = hits >= 2;
+    map.set(url, { hits, stopped, checkAt: Date.now() + GONE_RECHECK_MS });
+    if (!stopped || prev?.stopped) return;
+    setConnVersion((v) => v + 1);
+    if (autoRefreshEnabledRef.current) setStatus(`${label} は落ちたスレのため、自動更新から外しました (手で更新できます)`);
+  };
+  // 外したスレに dat が戻っていないかを確かめる (サーバーの不調で、生きているスレを外したままにしない)。戻っていれば、次の自動更新から取る
+  const recheckGoneThread = async (url: string) => {
+    const entry = goneThreadsRef.current.get(url);
+    if (!entry) return;
+    const startedAt = Date.now();
+    entry.checkAt = startedAt + GONE_RECHECK_MS;
+    try {
+      const r = await invoke<{ gone: boolean }>("fetch_thread_responses_command", { threadUrl: url, limit: null, autoRefresh: true, datOnly: true });
+      noteFetchOk(url, url, startedAt);
+      if (!r.gone) noteThreadGone(url, false, "");
+    } catch (e) {
+      // 次の回にまた確かめる。取得しすぎと断られたときは、同じサーバーのほかの取得も待たせる
+      noteFetchFailed(url, url, threadTabsRef.current.find((t) => t.threadUrl === url)?.title ?? url, String(e), startedAt);
+    }
   };
   const [connectTwitchInput, setConnectTwitchInput] = useState("");
   const [connectThreadInput, setConnectThreadInput] = useState("");
@@ -9340,9 +9428,12 @@ export default function App() {
         return { url: t.threadUrl, title: t.title, kind: "youtube", level, state, detail: `最後のコメント: ${formatAgo(info.lastMsgAt, now)}${why ? ` / ${why}` : ""}` };
       }
       const hasErr = !!info.err && (!info.okAt || (info.errAt ?? 0) > info.okAt);
-      const level = hasErr ? "warn" : info.okAt ? "ok" : "wait";
-      const state = hasErr ? "取得エラー" : info.okAt ? "取得できています" : "未取得";
-      const detail = `最後に取得できた時刻: ${formatAgo(info.okAt, now)}${hasErr ? ` / ${info.err} (${formatAgo(info.errAt, now)})` : ""}`;
+      const gone = goneThreadsRef.current.get(t.threadUrl)?.stopped === true;
+      const waitSec = Math.ceil((fetchHoldUntil(t.threadUrl, t.threadUrl) - now) / 1000);
+      const held = !gone && waitSec > 0;
+      const level = gone ? "idle" : hasErr || held ? "warn" : info.okAt ? "ok" : "wait";
+      const state = gone ? "落ちたスレ" : hasErr ? "取得エラー" : held ? "間隔を空けています" : info.okAt ? "取得できています" : "未取得";
+      const detail = `最後に取得できた時刻: ${formatAgo(info.okAt, now)}${hasErr ? ` / ${info.err} (${formatAgo(info.errAt, now)})` : ""}${gone ? " / 自動更新から外しています (手で更新できます)" : held && autoRefreshEnabled ? ` / 自動更新は約 ${waitSec} 秒後` : ""}`;
       return { url: t.threadUrl, title: t.title, kind: "board", level, state, detail };
     });
     const worst = rows.some((r) => r.level === "ng") ? "ng" : rows.some((r) => r.level === "warn") ? "warn"
@@ -9995,17 +10086,33 @@ export default function App() {
     busy.set(key, startedAt);
     try { await run(); } finally { if (busy.get(key) === startedAt) busy.delete(key); }
   };
+  // 自動更新で 1 つ取る。間隔を空けている間と、落ちて外したスレは取りに行かない
+  const autoFetch = async (key: string, url: string, run: () => Promise<void>) => {
+    const now = Date.now();
+    if (fetchHoldUntil(key, url) > now) return;
+    const gone = goneThreadsRef.current.get(key);
+    if (gone?.stopped) {
+      if (now >= gone.checkAt) await fetchIfIdle(key, () => recheckGoneThread(url));
+      return;
+    }
+    await fetchIfIdle(key, run);
+  };
   autoRefreshTickRef.current = () => {
+    // 閉じたタブの記録は消す (開き直したら、はじめから数え直す)
+    const isOpen = (url: string) => url === threadUrl.trim() || threadTabs.some((t) => t.threadUrl === url);
+    for (const url of [...goneThreadsRef.current.keys()]) if (!isOpen(url)) goneThreadsRef.current.delete(url);
+    for (const key of [...fetchHoldRef.current.keys()]) if (!key.startsWith("list:") && !isOpen(key)) fetchHoldRef.current.delete(key);
     // Fetch active tab responses (with UI update)
-    void fetchIfIdle(threadUrl.trim(), () => fetchResponsesFromCurrent(undefined, { keepSelection: true }));
+    void autoFetch(threadUrl.trim(), threadUrl.trim(), () => fetchResponsesFromCurrent(undefined, { keepSelection: true, auto: true }));
     // Fetch all background tabs silently
     const activeUrl = threadTabs[activeTabIndex]?.threadUrl;
     for (const tab of threadTabs) {
       if (tab.threadUrl !== activeUrl) {
-        void fetchIfIdle(tab.threadUrl, () => fetchBackgroundTabResponses(tab.threadUrl, tab.title));
+        void autoFetch(tab.threadUrl, tab.threadUrl, () => fetchBackgroundTabResponses(tab.threadUrl, tab.title));
       }
     }
-    void fetchIfIdle(`list:${activeBoardUrlRef.current || threadUrl}`, refreshThreadListSilently);
+    const listUrl = (activeBoardUrlRef.current || threadUrl).trim();
+    void autoFetch(`list:${listUrl}`, listUrl, () => refreshThreadListSilently({ auto: true }));
   };
   useEffect(() => {
     if (!autoRefreshEnabled || !isTauriRuntime()) return;

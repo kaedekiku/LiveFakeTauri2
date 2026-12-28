@@ -472,6 +472,8 @@ struct ThreadResponseItem {
 struct FetchResponsesResult {
     responses: Vec<ThreadResponseItem>,
     title: Option<String>,
+    /// 5ch の dat が無くなっている (落ちたスレ)。画面側が自動更新から外すのに使う
+    gone: bool,
 }
 
 /// Fetch BBS menu JSON, save to `bbs-menu.json`, fall back to cache on error.
@@ -543,7 +545,7 @@ async fn probe_thread_post_form(thread_url: String) -> Result<PostFormTokens, St
 }
 
 #[tauri::command]
-async fn fetch_thread_list(thread_url: String, limit: Option<usize>) -> Result<Vec<ThreadListItem>, String> {
+async fn fetch_thread_list(thread_url: String, limit: Option<usize>, auto_refresh: Option<bool>) -> Result<Vec<ThreadListItem>, String> {
     if !is_allowed_url(&thread_url) {
         return Err(format!("URL not allowed: {}", thread_url));
     }
@@ -564,7 +566,7 @@ async fn fetch_thread_list(thread_url: String, limit: Option<usize>) -> Result<V
             fetch_jpnkn_thread_list(&client, &thread_url, limit).await
         }
         _ => {
-            fetch_subject_threads(&client, &thread_url, limit).await
+            fetch_subject_threads(&client, &thread_url, limit, auto_refresh.unwrap_or(false)).await
         }
     }.map_err(|e| {
         let _ = core_store::append_log(&format!("fetch_thread_list error: {}", e));
@@ -592,6 +594,8 @@ async fn fetch_thread_responses_command(
     thread_url: String,
     limit: Option<usize>,
     since_res_no: Option<u32>,
+    auto_refresh: Option<bool>,
+    dat_only: Option<bool>,
 ) -> Result<FetchResponsesResult, String> {
     if !is_allowed_url(&thread_url) {
         return Err(format!("URL not allowed: {}", thread_url));
@@ -605,6 +609,8 @@ async fn fetch_thread_responses_command(
         .map_err(|e| e.to_string())?;
     let limit = limit.unwrap_or(usize::MAX);
     let site = detect_site_type(&thread_url);
+    let mut gone = false;
+    let mut not_modified = false;
     let (rows, title) = match site {
         Some(SiteType::Shitaraba) => {
             // 差分取得時は範囲指定 (since+1 以降) で通信量を抑える
@@ -614,13 +620,19 @@ async fn fetch_thread_responses_command(
             fetch_jpnkn_responses(&client, &thread_url, limit).await
         }
         _ => {
-            fetch_thread_responses(&client, &thread_url, limit).await
+            let mode = core_fetch::ThreadFetchMode { auto: auto_refresh.unwrap_or(false), dat_only: dat_only.unwrap_or(false) };
+            fetch_thread_responses(&client, &thread_url, limit, mode).await.map(|t| {
+                gone = t.gone;
+                not_modified = t.not_modified;
+                (t.responses, t.title)
+            })
         }
     }.map_err(|e| {
         let _ = core_store::append_log(&format!("fetch_responses error: {}", e));
         e.to_string()
     })?;
-    let _ = core_store::append_log(&format!("fetch_responses ok: {} rows", rows.len()));
+    let note = if gone { " (no dat)" } else if not_modified { " (not modified)" } else { "" };
+    let _ = core_store::append_log(&format!("fetch_responses ok: {} rows{}", rows.len(), note));
     let since = since_res_no.unwrap_or(0);
     Ok(FetchResponsesResult {
         responses: rows
@@ -635,6 +647,7 @@ async fn fetch_thread_responses_command(
             })
             .collect(),
         title,
+        gone,
     })
 }
 
